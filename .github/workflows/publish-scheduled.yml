@@ -1,0 +1,70 @@
+name: Publish scheduled posts
+
+# Every 30 minutes, publishes any post on the `scheduled` branch whose
+# publishAt time has passed. See SCHEDULER.md. GitHub can start scheduled
+# runs some minutes late, and the Actions tab has a button to run it now.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: publish-scheduled
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Look for a queue
+        id: queue
+        run: |
+          if git ls-remote --exit-code --heads origin scheduled >/dev/null; then
+            git fetch --depth 1 origin scheduled
+            git worktree add --detach "$RUNNER_TEMP/queue" FETCH_HEAD
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No scheduled branch, nothing to publish."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.queue.outputs.found == 'true'
+        with:
+          node-version: 20
+
+      - name: Publish posts that are due
+        id: publish
+        if: steps.queue.outputs.found == 'true'
+        run: |
+          node scripts/publish-scheduled.mjs "$RUNNER_TEMP/queue/queue" "$RUNNER_TEMP/published.txt"
+          if [ -s "$RUNNER_TEMP/published.txt" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push the site and clear the queue
+        if: steps.publish.outputs.any == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898333+github-actions[bot]@users.noreply.github.com"
+          slugs=$(paste -sd ' ' "$RUNNER_TEMP/published.txt")
+          git add -A
+          git commit -m "Publish scheduled: $slugs"
+          git push origin HEAD:master
+          cd "$RUNNER_TEMP/queue"
+          while read -r slug; do git rm -r -q "queue/$slug"; done < "$RUNNER_TEMP/published.txt"
+          git commit -m "Published: $slugs"
+          git push origin HEAD:scheduled
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" >/dev/null || echo "Pages will build from the push."
